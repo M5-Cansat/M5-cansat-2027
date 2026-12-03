@@ -54,12 +54,12 @@ void Mission_Update(void) {
 			pulse_s2 = 2000;
 
 		__HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, pulse_s1);
-		__HAL_TIM_SET_COMPARE(&htim15, TIM_CHANNEL_2, pulse_s2);
+		__HAL_TIM_SET_COMPARE(&htim16, TIM_CHANNEL_1, pulse_s2);
 
 	} else {
 		// En IDLE o ARMED, servos en posición neutra (90°) para ahorrar torque
 		__HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, 1500);
-		__HAL_TIM_SET_COMPARE(&htim15, TIM_CHANNEL_2, 1500);
+		__HAL_TIM_SET_COMPARE(&htim16, TIM_CHANNEL_1, 1500);
 	}
 
 	switch (currentState) {
