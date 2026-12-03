@@ -25,8 +25,9 @@
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
+
 /* USER CODE BEGIN Includes */
-/* USER CODE BEGIN Includes */
+
 #include "Mission_Data.h"
 #include "Sensors_Manager.h"
 #include "Mission_Manager.h"
@@ -36,7 +37,10 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+#include "M5_politicas_entrenadas.h"
+
 /* USER CODE END Includes */
+
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
@@ -56,9 +60,16 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+
+volatile uint32_t dbg_ipsr_inicio = 999;
+volatile uint32_t dbg_ipsr_antes_rtos = 999;
+volatile uint32_t dbg_icsr_antes_rtos = 999;
+volatile uint32_t dbg_primask_antes_rtos = 999;
+volatile uint32_t dbg_basepri_antes_rtos = 999;
+
 volatile int32_t dbg_kernel_init = -999;
 volatile int32_t dbg_kernel_state = -999;
-
+volatile uint8_t dbg_accion_agente = 255;
 volatile uint32_t dbg_ipsr = 999;
 volatile uint32_t dbg_primask = 999;
 volatile uint32_t dbg_basepri = 999;
@@ -91,7 +102,7 @@ void MX_FREERTOS_Init(void);
 int main(void) {
 
 	/* USER CODE BEGIN 1 */
-
+	dbg_ipsr_inicio = __get_IPSR();
 	/* USER CODE END 1 */
 
 	/* MCU Configuration--------------------------------------------------------*/
@@ -118,16 +129,34 @@ int main(void) {
 	MX_I2C3_Init();
 	MX_TIM2_Init();
 	MX_TIM15_Init();
+
+
 	/* USER CODE BEGIN 2 */
 
 	/* Inicialización de PWMs para Servos y Motor */
-	HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);  // Servo 1 (PA11)
-	HAL_TIM_PWM_Start(&htim15, TIM_CHANNEL_2); // Servo 2 (PA3)
+	HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);
+	HAL_TIM_PWM_Start(&htim15, TIM_CHANNEL_2);
 	HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
+
+	/* PRUEBA DE AISLAMIENTO: desactivar recepcion GPS */
+
 	GPS_Init();
-	// Arranca el modo interrupción para USART1
+
+	/* Prueba de inferencia del agente entrenado */
+	dbg_accion_agente = ATISQUE_POLITICA_SEMIGRADIENTE[2];
+
+	/* Diagnostico del contexto antes de FreeRTOS */
+	dbg_ipsr_antes_rtos = __get_IPSR();
+
+	dbg_icsr_antes_rtos =
+	    SCB->ICSR & 0x1FFU;
+
+	dbg_primask_antes_rtos = __get_PRIMASK();
+
+	dbg_basepri_antes_rtos = __get_BASEPRI();
 
 	/* USER CODE END 2 */
+
 
 	/* Init scheduler */
 	/* Init scheduler */
