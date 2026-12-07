@@ -35,7 +35,7 @@
 #include "ekf_orientation.h"
 #include "FreeRTOS.h"
 #include "task.h"
-
+#include "Motor_Manager.h"
 #include "M5_politicas_entrenadas.h"
 
 /* USER CODE END Includes */
@@ -47,7 +47,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define MOTOR_BENCH_TEST 0
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -142,6 +142,26 @@ int main(void)
 
   /* Actuador de despliegue */
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
+
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+
+
+  /* Inicializar motores detenidos */
+
+
+
+
+
+  Motor_Manager_Init();
+
+  #if MOTOR_BENCH_TEST
+
+      /* Mantener accion AVANZAR activa */
+      Motor_Manager_Execute(ATISQUE_RETROCEDER);
+
+  #endif
+
+
 
 
 	/* PRUEBA DE AISLAMIENTO: desactivar recepcion GPS */
@@ -249,7 +269,8 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_LSE|RCC_OSCILLATORTYPE_MSI;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_MSI;
+
   RCC_OscInitStruct.LSEState = RCC_LSE_OFF;
   RCC_OscInitStruct.MSIState = RCC_MSI_ON;
   RCC_OscInitStruct.MSICalibrationValue = 0;
@@ -282,7 +303,7 @@ void SystemClock_Config(void)
 
   /** Enable MSI Auto calibration
   */
-  // HAL_RCCEx_EnableMSIPLLMode();
+  // HAL_RCCEx_EnableMSIPLLMode();HAL_RCCEx_EnableMSIPLLMode();
 }
 
 /* USER CODE BEGIN 4 */

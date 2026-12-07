@@ -24,7 +24,6 @@
 #include "cmsis_os.h"
 
 /* Private includes ----------------------------------------------------------*/
-
 /* USER CODE BEGIN Includes */
 
 #include "M5_GPS_NMEA.h"
@@ -38,11 +37,10 @@
 #include "Sensors_Manager.h"
 #include "Mission_Manager.h"
 #include "ekf_orientation.h"
-
+#include "Motor_Manager.h"
 #include <string.h>
-
+#include <math.h>
 /* USER CODE END Includes */
-
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
@@ -51,6 +49,10 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+#define ATISQUE_LED_SARSA_TEST   0
+#define ATISQUE_LED_GPS_TEST     1
+#define ATISQUE_LED_ANGULAR_TEST 1
 
 /* USER CODE END PD */
 
@@ -62,6 +64,35 @@
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
 
+/* Lecturas calculadas en Sensors_Manager.c */
+extern volatile float dbg_gyro_giro_rel_deg;
+extern volatile uint8_t dbg_gyro_cal_listo;
+
+/* Referencia de orientacion GPS + giroscopio */
+volatile uint8_t dbg_ref_orientacion_solicitar = 0u;
+
+/* 1 = avance respecto al frente del rover
+ * 2 = retroceso respecto al frente del rover
+ */
+volatile uint8_t dbg_ref_orientacion_modo = 1u;
+/* Rumbo inicial introducido manualmente */
+volatile double dbg_ref_orientacion_manual_deg = 0.0;
+
+/* 0 = sin referencia
+ * 1 = referencia establecida
+ * 2 = solicitud rechazada
+ */
+volatile uint8_t dbg_ref_orientacion_estado = 0u;
+volatile uint32_t dbg_ref_orientacion_eventos = 0u;
+volatile uint32_t dbg_ref_orientacion_tick_ms = 0u;
+volatile double dbg_ref_orientacion_geo_deg = 0.0;
+volatile float dbg_ref_gyro_deg = 0.0f;
+
+volatile double dbg_orientacion_rover_deg = 0.0;
+volatile double dbg_angulo_rel_diana_deg = 999.0;
+
+volatile uint32_t dbg_heap_antes_nav = 0u;
+volatile uint32_t dbg_heap_despues_nav = 0u;
 /* Diagnostico de diana virtual */
 volatile uint8_t dbg_diana_fijada = 0u;
 volatile uint8_t dbg_diana_muestras = 0u;
@@ -120,18 +151,28 @@ volatile uint32_t dbg_nav_ciclos = 0u;
 
 volatile uint8_t dbg_nav_creada = 0u;
 
+/* Diagnostico SARSA con orientacion estimada */
+volatile uint16_t dbg_nav_estado_angular_prueba = ATISQUE_N_ESTADOS;
+volatile uint8_t dbg_nav_accion_angular_prueba = 255u;
+volatile uint8_t dbg_nav_sector_angular_prueba = 8u;
+
 /* ============================================
  * VARIABLES DE DIAGNOSTICO GPS
  * ============================================ */
 
 volatile uint8_t dbg_gps_estado = M5_GPS_NO_DATA;
-
+/* Prueba de seguridad: 0 = GPS normal, 1 = fallo simulado */
+volatile uint8_t dbg_gps_fallo_simulado = 0u;
 volatile uint32_t dbg_gps_edad_ms = 0xFFFFFFFFu;
 
 volatile double dbg_gps_latitud = 0.0;
 
 volatile double dbg_gps_longitud = 0.0;
-
+/* Diagnostico del rumbo de desplazamiento GPS */
+volatile double dbg_rumbo_gps_deg = 0.0;
+volatile double dbg_rumbo_gps_tramo_m = 0.0;
+volatile uint8_t dbg_rumbo_gps_valido = 0u;
+volatile uint32_t dbg_rumbo_gps_edad_ms = 0xFFFFFFFFu;
 volatile uint8_t dbg_gps_satelites = 0u;
 
 
@@ -238,16 +279,24 @@ void MX_FREERTOS_Init(void) {
 
   /* USER CODE BEGIN RTOS_THREADS */
 
-	/* Crear tarea del agente entrenado */
-	NavTaskHandle = osThreadNew(
-	    StartNavTask,
-	    NULL,
-	    &NavTask_attributes
-	);
+  /* Medir memoria antes de crear NavTask */
+  dbg_heap_antes_nav =
+      (uint32_t)xPortGetFreeHeapSize();
 
-	/* Verificar que la tarea se creo */
-	dbg_nav_creada =
-	    (NavTaskHandle != NULL) ? 1u : 0u;
+  /* Crear la tarea de navegacion SARSA */
+  NavTaskHandle = osThreadNew(
+      StartNavTask,
+      NULL,
+      &NavTask_attributes
+  );
+
+  /* Medir memoria despues del intento */
+  dbg_heap_despues_nav =
+      (uint32_t)xPortGetFreeHeapSize();
+
+  /* Registrar si se creo correctamente */
+  dbg_nav_creada =
+      (NavTaskHandle != NULL) ? 1u : 0u;
 
   /* USER CODE END RTOS_THREADS */
 
@@ -264,17 +313,92 @@ void MX_FREERTOS_Init(void) {
  * @retval None
  */
 /* USER CODE END Header_StartMissionTask */
+
 void StartMissionTask(void *argument)
 {
-  /* USER CODE BEGIN StartMissionTask */
-	Mission_Init();
-	/* Infinite loop */
-	for (;;) {
-		Mission_Update();
-		osDelay(100);
-	}
-  /* USER CODE END StartMissionTask */
+    /* USER CODE BEGIN StartMissionTask */
+    (void)argument;
+
+    Mission_Init();
+
+    uint32_t ultimo_evento_ref = dbg_ref_orientacion_eventos;
+    uint8_t pulsos_restantes = 0u;
+    uint8_t led_encendido = 0u;
+    uint32_t siguiente_cambio = HAL_GetTick();
+
+    /* LED integrado inicialmente apagado */
+    HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);
+
+    for (;;)
+    {
+        /* Mantener la mision normal */
+        Mission_Update();
+
+        /* Detectar nueva solicitud procesada */
+        uint32_t evento_ref = dbg_ref_orientacion_eventos;
+        uint8_t estado_ref = dbg_ref_orientacion_estado;
+
+        if (evento_ref != ultimo_evento_ref)
+        {
+            ultimo_evento_ref = evento_ref;
+
+            if (estado_ref == 1u)
+            {
+                pulsos_restantes = 1u;
+            }
+            else if (estado_ref == 2u)
+            {
+                pulsos_restantes = 2u;
+            }
+            else
+            {
+                pulsos_restantes = 0u;
+            }
+
+            led_encendido = 0u;
+
+            HAL_GPIO_WritePin(
+                LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET
+            );
+
+            siguiente_cambio = HAL_GetTick();
+        }
+
+        /* Control del LED sin bloquear FreeRTOS */
+        uint32_t ahora = HAL_GetTick();
+
+        if ((pulsos_restantes > 0u) &&
+            ((int32_t)(ahora - siguiente_cambio) >= 0))
+        {
+            if (led_encendido == 0u)
+            {
+                /* Encender LED durante 800 ms */
+                HAL_GPIO_WritePin(
+                    LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET
+                );
+
+                led_encendido = 1u;
+                siguiente_cambio = ahora + 800u;
+            }
+            else
+            {
+                /* Apagar LED durante 400 ms */
+                HAL_GPIO_WritePin(
+                    LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET
+                );
+
+                led_encendido = 0u;
+                pulsos_restantes--;
+                siguiente_cambio = ahora + 400u;
+            }
+        }
+
+        osDelay(100);
+    }
+
+    /* USER CODE END StartMissionTask */
 }
+
 
 /* USER CODE BEGIN Header_StartTaskSensorsTask */
 /**
@@ -314,6 +438,25 @@ void StartTaskBridgeTask(void *argument)
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+
+/* Normalizar angulo geografico entre 0 y 360 grados */
+static double ATISQUE_Normalizar360(double angulo)
+{
+    double resultado = fmod(angulo, 360.0);
+
+    if (resultado < 0.0)
+    {
+        resultado += 360.0;
+    }
+
+    return resultado;
+}
+
+/* Normalizar angulo relativo entre -180 y +180 grados */
+static double ATISQUE_Normalizar180(double angulo)
+{
+    return ATISQUE_Normalizar360(angulo + 180.0) - 180.0;
+}
 
 
 
@@ -363,7 +506,7 @@ void StartNavTask(void *argument)
     {
         dbg_nav_validacion = 2u;
     }
-
+#if ATISQUE_LED_SARSA_TEST
     /* ============================================
      * 2. OBSERVACION SIMULADA DEL ROVER
      * ============================================ */
@@ -393,13 +536,25 @@ void StartNavTask(void *argument)
     {
         dbg_nav_estado = ATISQUE_N_ESTADOS;
     }
-
+#else
+    dbg_nav_estado = ATISQUE_N_ESTADOS;
+    dbg_nav_accion = 255u;
+#endif
     /* ============================================
      * 4. CONFIGURAR PERIODO DE NAVEGACION
      * ============================================ */
     /* Guardar la ultima sentencia NMEA procesada */
     static char ultima_sentencia_procesada[100] = {0};
     static M5_DianaVirtual_t diana_virtual = {0};
+    /* Referencia para estimar el rumbo de desplazamiento */
+
+    static uint8_t rumbo_gps_tiene_referencia = 0u;
+
+    static double rumbo_gps_lat_ref = 0.0;
+    static double rumbo_gps_lon_ref = 0.0;
+
+    static uint32_t rumbo_gps_tick_ref = 0u;
+    static uint32_t rumbo_gps_tick_ultimo = 0u;
     TickType_t ultimo_despertar =
         xTaskGetTickCount();
 
@@ -412,22 +567,96 @@ void StartNavTask(void *argument)
 
     for (;;)
     {
-        /* ----------------------------------------
-         * CONSULTAR POLITICA SARSA
-         * ---------------------------------------- */
 
-        uint16_t estado = dbg_nav_estado;
+#if ATISQUE_LED_SARSA_TEST
 
-        if ((dbg_nav_validacion == 1u) &&
-            (estado < ATISQUE_N_ESTADOS))
-        {
-            dbg_nav_accion =
-                ATISQUE_POLITICA_SEMIGRADIENTE[estado];
-        }
-        else
-        {
-            dbg_nav_accion = 255u;
-        }
+    /*
+     * ATISQUE - Prueba de SARSA con LED.
+     *
+     * Simula diferentes direcciones relativas
+     * entre el rover y la diana.
+     *
+     * La politica decide la accion.
+     */
+
+    static const double angulos_prueba[4] =
+    {
+        0.0,                  /* 0 grados */
+        1.5707963267948966,   /* 90 grados */
+        3.1415926535897932,   /* 180 grados */
+       -2.3561944901923450    /* -135 grados */
+    };
+
+    uint32_t indice_prueba = dbg_nav_ciclos % 4u;
+
+    M5_Observacion_t obs_led =
+    {
+        .distancia_m = 10.0,
+        .angulo_rel_rad = angulos_prueba[indice_prueba],
+        .rumbo_conocido = true,
+        .volteado = false,
+        .bloqueado = false
+    };
+
+    uint16_t estado_led = ATISQUE_N_ESTADOS;
+
+    if (M5_StateEncoder_Encode(
+            &obs_led,
+            &estado_led))
+    {
+        dbg_nav_estado = estado_led;
+    }
+    else
+    {
+        dbg_nav_estado = ATISQUE_N_ESTADOS;
+    }
+
+#endif
+
+
+    /* ----------------------------------------
+     * CONSULTAR POLITICA SARSA (PRUEBA LED)
+     * ---------------------------------------- */
+
+    #if ATISQUE_LED_SARSA_TEST
+
+    uint16_t estado = dbg_nav_estado;
+
+    if ((dbg_nav_validacion == 1u) &&
+        (estado < ATISQUE_N_ESTADOS))
+    {
+        dbg_nav_accion =
+            ATISQUE_POLITICA_SEMIGRADIENTE[estado];
+    }
+    else
+    {
+        dbg_nav_accion = 255u;
+    }
+
+    #endif
+
+
+        #if ATISQUE_LED_SARSA_TEST
+
+            if ((dbg_nav_validacion == 1u) &&
+                (estado < ATISQUE_N_ESTADOS) &&
+                (dbg_nav_accion <= ATISQUE_DERECHA))
+            {
+                /* La accion proviene de SARSA */
+                Motor_Manager_Execute(dbg_nav_accion);
+            }
+            else
+            {
+                /* Estado o accion invalida: detener */
+                Motor_Manager_Stop();
+            }
+
+#elif !ATISQUE_LED_GPS_TEST
+
+    /* Ninguna prueba activa: salidas apagadas */
+    Motor_Manager_Stop();
+
+#endif
 
         /* Contar ejecuciones */
         dbg_nav_ciclos++;
@@ -515,6 +744,78 @@ void StartNavTask(void *argument)
 
                         dbg_gps_satelites =
                             posicion_gps.satellites;
+
+                        /* ============================================
+                         * ESTIMAR RUMBO DE DESPLAZAMIENTO CON GPS
+                         * ============================================ */
+
+                        const double RAD = 0.017453292519943295;
+                        const double DEG = 57.29577951308232;
+                        const double R_TIERRA = 6371000.0;
+
+                        uint32_t ahora_gps_ms = HAL_GetTick();
+
+                        if (rumbo_gps_tiene_referencia == 0u)
+                        {
+                            /* Primera posicion valida */
+                            rumbo_gps_lat_ref = posicion_gps.latitude_deg;
+                            rumbo_gps_lon_ref = posicion_gps.longitude_deg;
+
+                            rumbo_gps_tick_ref = ahora_gps_ms;
+                            rumbo_gps_tiene_referencia = 1u;
+                        }
+                        else
+                        {
+                            /* Diferencias respecto a la referencia */
+                            double lat_actual = posicion_gps.latitude_deg;
+                            double lon_actual = posicion_gps.longitude_deg;
+
+                            double lat_media =
+                                (lat_actual + rumbo_gps_lat_ref) * 0.5 * RAD;
+
+                            double norte_m =
+                                (lat_actual - rumbo_gps_lat_ref) *
+                                RAD * R_TIERRA;
+
+                            double este_m =
+                                (lon_actual - rumbo_gps_lon_ref) *
+                                RAD * R_TIERRA * cos(lat_media);
+
+                            /* Desplazamiento horizontal */
+                            double tramo_m = sqrt(
+                                norte_m * norte_m +
+                                este_m * este_m
+                            );
+
+                            dbg_rumbo_gps_tramo_m = tramo_m;
+
+                            /*
+                             * Exigir desplazamiento suficiente para
+                             * reducir efectos del ruido del GPS.
+                             */
+                            if ((tramo_m >= 3.0) &&
+                                ((ahora_gps_ms - rumbo_gps_tick_ref) >= 4000u))
+                            {
+                                /* Rumbo geografico: 0 Norte, 90 Este */
+                                double rumbo = atan2(este_m, norte_m) * DEG;
+
+                                if (rumbo < 0.0)
+                                {
+                                    rumbo += 360.0;
+                                }
+
+                                dbg_rumbo_gps_deg = rumbo;
+                                dbg_rumbo_gps_valido = 1u;
+
+                                rumbo_gps_tick_ultimo = ahora_gps_ms;
+
+                                /* Reiniciar referencia para el siguiente tramo */
+                                rumbo_gps_lat_ref = lat_actual;
+                                rumbo_gps_lon_ref = lon_actual;
+                                rumbo_gps_tick_ref = ahora_gps_ms;
+                            }
+                        }
+
 
                         /* ============================================
                          * DIANA VIRTUAL A 50 METROS
@@ -610,6 +911,285 @@ void StartNavTask(void *argument)
                 dbg_gps_estado = (uint8_t)M5_GPS_NO_DATA;
             }
         }
+
+        /* ============================================
+         * VALIDEZ DEL RUMBO GPS
+         * ============================================ */
+
+        uint32_t ahora_rumbo_ms = HAL_GetTick();
+
+        if (rumbo_gps_tick_ultimo != 0u)
+        {
+            dbg_rumbo_gps_edad_ms =
+                ahora_rumbo_ms - rumbo_gps_tick_ultimo;
+        }
+        else
+        {
+            dbg_rumbo_gps_edad_ms = 0xFFFFFFFFu;
+        }
+
+        /* Invalidar rumbo cuando no hay datos confiables */
+        if ((dbg_gps_estado != (uint8_t)M5_GPS_VALID) ||
+            (dbg_gps_edad_ms > 2500u) ||
+            (dbg_gps_fallo_simulado != 0u) ||
+            (dbg_rumbo_gps_edad_ms > 15000u))
+        {
+            dbg_rumbo_gps_valido = 0u;
+        }
+
+        /* Perder la referencia si se pierde el GPS */
+        if ((dbg_gps_estado != (uint8_t)M5_GPS_VALID) ||
+            (dbg_gps_edad_ms > 2500u))
+        {
+            rumbo_gps_tiene_referencia = 0u;
+        }
+
+        /* ============================================
+         * REFERENCIA GPS + GIROSCOPIO
+         * SOLO DIAGNOSTICO DE ORIENTACION
+         * ============================================ */
+
+
+        /* ============================================
+         * REFERENCIA MANUAL O GPS
+         * ============================================ */
+
+        if (dbg_ref_orientacion_solicitar != 0u)
+        {
+            uint8_t referencia_aceptada = 0u;
+            double rumbo_referencia = 0.0;
+
+            /* MODO 3: REFERENCIA MANUAL */
+            if (dbg_ref_orientacion_modo == 3u)
+            {
+                if ((dbg_gyro_cal_listo == 1u) &&
+                    isfinite(dbg_ref_orientacion_manual_deg) &&
+                    (dbg_ref_orientacion_manual_deg >= 0.0) &&
+                    (dbg_ref_orientacion_manual_deg < 360.0))
+                {
+                    rumbo_referencia =
+                        dbg_ref_orientacion_manual_deg;
+
+                    referencia_aceptada = 1u;
+                }
+            }
+
+            /* MODOS 1 Y 2: REFERENCIA GPS */
+            else if ((dbg_ref_orientacion_modo == 1u ||
+                      dbg_ref_orientacion_modo == 2u) &&
+                     (dbg_gyro_cal_listo == 1u) &&
+                     (dbg_rumbo_gps_valido == 1u) &&
+                     (dbg_rumbo_gps_edad_ms <= 15000u) &&
+                     (dbg_gps_estado == (uint8_t)M5_GPS_VALID) &&
+                     (dbg_gps_edad_ms <= 2500u) &&
+                     (dbg_gps_fallo_simulado == 0u))
+            {
+                rumbo_referencia = dbg_rumbo_gps_deg;
+
+                if (dbg_ref_orientacion_modo == 2u)
+                {
+                    rumbo_referencia += 180.0;
+                }
+
+                referencia_aceptada = 1u;
+            }
+
+            if (referencia_aceptada == 1u)
+            {
+                dbg_ref_orientacion_geo_deg =
+                    ATISQUE_Normalizar360(rumbo_referencia);
+
+                dbg_ref_gyro_deg = dbg_gyro_giro_rel_deg;
+
+                dbg_ref_orientacion_tick_ms = HAL_GetTick();
+
+                dbg_ref_orientacion_estado = 1u;
+            }
+            else
+            {
+                dbg_ref_orientacion_estado = 2u;
+            }
+            dbg_ref_orientacion_eventos++;
+            dbg_ref_orientacion_solicitar = 0u;
+        }
+
+
+        /* ============================================
+         * ACTUALIZAR ORIENTACION ESTIMADA
+         * ============================================ */
+
+        if ((dbg_ref_orientacion_estado == 1u) &&
+            (dbg_gyro_cal_listo == 1u))
+        {
+            double giro_desde_referencia =
+                (double)dbg_gyro_giro_rel_deg -
+                (double)dbg_ref_gyro_deg;
+
+            /* Giro horario del MPU6500 es negativo;
+               rumbo geografico horario es positivo */
+            dbg_orientacion_rover_deg =
+                ATISQUE_Normalizar360(
+                    dbg_ref_orientacion_geo_deg -
+                    giro_desde_referencia
+                );
+
+            if ((dbg_diana_fijada == 1u) &&
+                (dbg_gps_estado == (uint8_t)M5_GPS_VALID) &&
+                (dbg_gps_edad_ms <= 2500u) &&
+                (dbg_gps_fallo_simulado == 0u))
+            {
+                /*
+                 * Angulo positivo = diana a la izquierda.
+                 * Consistente con M5_StateEncoder.
+                 */
+                dbg_angulo_rel_diana_deg =
+                    ATISQUE_Normalizar180(
+                        dbg_orientacion_rover_deg -
+                        dbg_diana_rumbo_objetivo_deg
+                    );
+            }
+            else
+            {
+                dbg_angulo_rel_diana_deg = 999.0;
+            }
+        }
+        else
+        {
+            dbg_angulo_rel_diana_deg = 999.0;
+        }
+
+        /* ============================================
+         * PRUEBA ANGULAR SARSA - SOLO DIAGNOSTICO
+         * ============================================ */
+
+        dbg_nav_estado_angular_prueba = ATISQUE_N_ESTADOS;
+        dbg_nav_accion_angular_prueba = 255u;
+        dbg_nav_sector_angular_prueba = 8u;
+
+        if ((dbg_ref_orientacion_estado == 1u) &&
+            (dbg_gyro_cal_listo == 1u) &&
+            (dbg_nav_validacion == 1u) &&
+            (dbg_diana_fijada == 1u) &&
+            (dbg_gps_estado == (uint8_t)M5_GPS_VALID) &&
+            (dbg_gps_edad_ms <= 2500u) &&
+            (dbg_gps_fallo_simulado == 0u) &&
+            isfinite(dbg_angulo_rel_diana_deg) &&
+            (dbg_angulo_rel_diana_deg >= -180.0) &&
+            (dbg_angulo_rel_diana_deg <= 180.0) &&
+            isfinite(dbg_diana_distancia_m) &&
+            (dbg_diana_distancia_m >= 0.0))
+        {
+            M5_Observacion_t obs_angular = {
+                .distancia_m = dbg_diana_distancia_m,
+                .angulo_rel_rad =
+                    dbg_angulo_rel_diana_deg * 0.017453292519943295,
+                .rumbo_conocido = true,
+                .volteado = false,
+                .bloqueado = false
+            };
+
+            uint16_t estado_angular = ATISQUE_N_ESTADOS;
+
+            if (M5_StateEncoder_Encode(
+                    &obs_angular,
+                    &estado_angular))
+            {
+                dbg_nav_estado_angular_prueba = estado_angular;
+
+                dbg_nav_sector_angular_prueba =
+                    (uint8_t)((estado_angular / 4u) % 9u);
+
+                dbg_nav_accion_angular_prueba =
+                    ATISQUE_POLITICA_SEMIGRADIENTE[estado_angular];
+            }
+        }
+
+        /* ============================================
+         * NAVEGACION REAL GPS -> SARSA
+         * ============================================ */
+
+        if ((dbg_gps_fallo_simulado == 0u) &&
+            (dbg_nav_validacion == 1u) &&
+            (dbg_diana_fijada == 1u) &&
+            (dbg_gps_estado == (uint8_t)M5_GPS_VALID) &&
+            (dbg_gps_edad_ms <= 2500u) &&
+            (dbg_diana_estado_politica < ATISQUE_N_ESTADOS) &&
+            (dbg_diana_accion_politica < 4u))
+
+        {
+            /* Estado obtenido de la distancia GPS real */
+            dbg_nav_estado = dbg_diana_estado_politica;
+
+            /* Accion de la politica SARSA entrenada */
+            dbg_nav_accion = dbg_diana_accion_politica;
+        }
+        else
+        {
+            /* Sin GPS valido o sin diana: no hay decision */
+            dbg_nav_estado = ATISQUE_N_ESTADOS;
+            dbg_nav_accion = 255u;
+        }
+
+        /* ============================================
+         * PRUEBA GPS REAL -> SARSA -> LED
+         * ============================================ */
+
+
+        /* ============================================
+         * PRUEBA GPS -> SARSA ANGULAR -> LED
+         * ============================================ */
+
+        #if ATISQUE_LED_GPS_TEST
+
+        /* Verificar seguridad general de navegacion */
+        if ((dbg_gps_fallo_simulado == 0u) &&
+            (dbg_nav_validacion == 1u) &&
+            (dbg_diana_fijada == 1u) &&
+            (dbg_gps_estado == (uint8_t)M5_GPS_VALID) &&
+            (dbg_gps_edad_ms <= 2500u) &&
+            (dbg_nav_estado < ATISQUE_N_ESTADOS) &&
+            (dbg_nav_accion <= ATISQUE_DERECHA))
+        {
+        #if ATISQUE_LED_ANGULAR_TEST
+
+            /* Verificar orientacion y estado angular */
+            if ((dbg_ref_orientacion_estado == 1u) &&
+                (dbg_ref_orientacion_tick_ms != 0u) &&
+                ((uint32_t)(HAL_GetTick() -
+                  dbg_ref_orientacion_tick_ms) <= 60000u) &&
+                (dbg_gyro_cal_listo == 1u) &&
+                (dbg_nav_sector_angular_prueba < 8u) &&
+                (dbg_nav_estado_angular_prueba <
+                 ATISQUE_N_ESTADOS) &&
+                (dbg_nav_accion_angular_prueba <=
+                 ATISQUE_DERECHA))
+            {
+                /* Accion seleccionada con orientacion */
+                Motor_Manager_Execute(
+                    dbg_nav_accion_angular_prueba
+                );
+            }
+            else
+            {
+                /* Referencia o sector no confiable */
+                Motor_Manager_Stop();
+            }
+
+        #else
+
+            /* Modo anterior: SARSA sin rumbo conocido */
+            Motor_Manager_Execute(dbg_nav_accion);
+
+        #endif
+        }
+        else
+        {
+            /* Sin GPS valido o fallo de navegacion */
+            Motor_Manager_Stop();
+        }
+
+        #endif
+
 
         /* ============================================
          * DIAGNOSTICO DE MEMORIA FREERTOS
