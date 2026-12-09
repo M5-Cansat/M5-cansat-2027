@@ -200,6 +200,7 @@ C.append(md(r"""## 3. SARSA (Unidad 2) — control on-policy por Diferencia Temp
 $$Q(S_t,A_t) \leftarrow Q(S_t,A_t) + \alpha\big[R_{t+1} + \gamma\,Q(S_{t+1},A_{t+1}) - Q(S_t,A_t)\big]$$
 
 - **On-policy:** $A_{t+1}$ es la acción que **realmente** toma la política $\varepsilon$-greedy, así que aprende rutas que toleran sus propios errores de exploración (más seguro para un robot físico que Q-Learning).
+- **Estado terminal:** si $S'$ es terminal (llegó o se salió) el objetivo es solo $R$, como en el código de clase (`q_next = 0.0 if terminated`); si se corta por tiempo (`truncated`) sí se usa $Q(S',A')$.
 - **Política $\varepsilon$-greedy:** con probabilidad $\varepsilon$ explora (acción al azar), si no explota $\arg\max_a Q(s,a)$.
 - **Optimismo:** iniciar $Q_0 > 0$ hace que las acciones no probadas parezcan buenas → más exploración.
 - **$\alpha$ decreciente:** como el GPS hace la recompensa ruidosa, bajar $\alpha$ al final estabiliza la tabla. Se prueban dos formas: lineal hasta el 10 % y la de la Tarea 9, $\alpha(ep) = \dfrac{\alpha_0}{1 + 0.0005\cdot ep}$.
@@ -425,6 +426,8 @@ C.append(md(r"""## 8. Comparación: SARSA semi-gradiente lineal (Unidad 3)
 En vez de una tabla se aprenden **pesos** $\mathbf{w}$: $\hat q(s,a,\mathbf{w}) = \mathbf{w}_a^\top \mathbf{x}(s)$, con características *one-hot* apiladas por acción (sesgo, distancia, ángulo×volteado, bloqueado×volteado → 27 por acción).
 
 $$\mathbf{w} \leftarrow \mathbf{w} + \alpha\big[R + \gamma\,\hat q(S',A',\mathbf{w}) - \hat q(S,A,\mathbf{w})\big]\,\nabla_{\mathbf{w}}\hat q(S,A,\mathbf{w})$$
+
+El paso es $\alpha/|\mathbf{x}(s)|$ (4 características activas), como el $\alpha/8$ con 8 *tilings* de Mountain Car en clase. Si $S'$ es terminal el objetivo es solo $R$.
 
 Usa menos parámetros (108 frente a 576) a cambio de no poder representar cualquier combinación de estado: generaliza entre distancias."""))
 C.append(code(r"""display(tabla.xs("Tabular vs semi-gradiente (Unidad 3)", level=0))
